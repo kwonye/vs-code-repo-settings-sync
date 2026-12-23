@@ -128,7 +128,7 @@
     "package": "bunx @vscode/vsce package --no-dependencies"
   },
   "dependencies": {
-    "@octokit/rest": "^21.1.0"
+    "@octokit/rest": "^22.0.1"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
