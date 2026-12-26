@@ -50,7 +50,7 @@ export class SyncManager implements vscode.Disposable {
 
   public async initialize(): Promise<void> {
     const isEnabled = this.context.globalState.get<boolean>(STORAGE_KEYS.IS_SYNC_ENABLED, false);
-    if (isEnabled) {
+    if (isEnabled && !this.context.globalState.get<boolean>(STORAGE_KEYS.SETUP_INCOMPLETE, false)) {
       const lastSyncedTime = this.context.globalState.get<number>(STORAGE_KEYS.LAST_SYNCED_TIMESTAMP);
       this.statusBar.setStatus('idle', lastSyncedTime ? new Date(lastSyncedTime) : undefined);
       this.startWatchers();
@@ -78,9 +78,12 @@ export class SyncManager implements vscode.Disposable {
     try {
       await this.configureSync();
     } catch (err) {
-      this.statusBar.setStatus('error');
+      const needsSetup = this.context.globalState.get<boolean>(STORAGE_KEYS.SETUP_INCOMPLETE, false);
+      this.statusBar.setStatus(needsSetup ? 'disabled' : 'error');
       this.logger.error('Could not set up settings sync', err);
-      vscode.window.showErrorMessage('Could not finish setting up Repo Settings Sync. Check the extension log and try again.');
+      vscode.window.showErrorMessage(needsSetup
+        ? 'Setup failed. Sync remains off because local files may have changed. Run Turn on Settings Sync again and choose the intended repository before syncing.'
+        : 'Could not finish setting up Repo Settings Sync. Check the extension log and try again.');
     } finally {
       this.isSyncing = false;
     }
@@ -165,6 +168,18 @@ export class SyncManager implements vscode.Disposable {
       }
     }
 
+    // A switch can partially modify local files or the saved snapshot before
+    // failing. Persist a hold before any such changes; never resume the old
+    // repository automatically or through a manual command after failure.
+    const previousRepo = config.get<string>('repository');
+    const switchingRepo = previousRepo?.toLowerCase() !== `${owner}/${repo}`.toLowerCase();
+    if (switchingRepo) {
+      await this.context.globalState.update(STORAGE_KEYS.SETUP_INCOMPLETE, true);
+      await this.context.globalState.update(STORAGE_KEYS.IS_SYNC_ENABLED, false);
+      this.stopWatchers();
+      this.stopPolling();
+    }
+
     // 5. Apply the initial sync using the chosen target. Unlike the manual
     // commands, failures must propagate so the wizard does not enable sync.
     this.statusBar.setStatus('syncing');
@@ -183,6 +198,7 @@ export class SyncManager implements vscode.Disposable {
     const now = new Date();
     await config.update('repository', `${owner}/${repo}`, vscode.ConfigurationTarget.Global);
     await this.context.globalState.update(STORAGE_KEYS.LAST_SYNCED_TIMESTAMP, now.getTime());
+    await this.context.globalState.update(STORAGE_KEYS.SETUP_INCOMPLETE, false);
     await this.context.globalState.update(STORAGE_KEYS.IS_SYNC_ENABLED, true);
     this.statusBar.setStatus('idle', now);
 
@@ -222,7 +238,7 @@ export class SyncManager implements vscode.Disposable {
     }
 
     const isEnabled = this.context.globalState.get<boolean>(STORAGE_KEYS.IS_SYNC_ENABLED, false);
-    if (!isEnabled) {
+    if (!isEnabled || this.context.globalState.get<boolean>(STORAGE_KEYS.SETUP_INCOMPLETE, false)) {
       return;
     }
 
@@ -306,6 +322,10 @@ export class SyncManager implements vscode.Disposable {
    * Force download settings from remote and overwrite local files.
    */
   public async downloadSettings(): Promise<void> {
+    await this.runManualSync(() => this.downloadConfiguredSettings());
+  }
+
+  private async downloadConfiguredSettings(): Promise<void> {
     const auth = await this.authManager.getSession();
     if (!auth) {
       vscode.window.showErrorMessage('Not authenticated with GitHub.');
@@ -348,6 +368,10 @@ export class SyncManager implements vscode.Disposable {
    * Force upload local settings and overwrite remote repository.
    */
   public async uploadSettings(): Promise<void> {
+    await this.runManualSync(() => this.uploadConfiguredSettings());
+  }
+
+  private async uploadConfiguredSettings(): Promise<void> {
     const auth = await this.authManager.getSession();
     if (!auth) {
       vscode.window.showErrorMessage('Not authenticated with GitHub.');
@@ -379,6 +403,24 @@ export class SyncManager implements vscode.Disposable {
       this.statusBar.setStatus('error');
       this.logger.error('Upload settings failed', err);
       vscode.window.showErrorMessage('Failed to upload settings.');
+    }
+  }
+
+  private async runManualSync(operation: () => Promise<void>): Promise<void> {
+    if (this.context.globalState.get<boolean>(STORAGE_KEYS.SETUP_INCOMPLETE, false)) {
+      vscode.window.showWarningMessage('Finish setting up Repo Settings Sync before uploading or downloading.');
+      return;
+    }
+    if (this.isSyncing) {
+      vscode.window.showWarningMessage('Sync is already in progress. Try again after it finishes.');
+      return;
+    }
+
+    this.isSyncing = true;
+    try {
+      await operation();
+    } finally {
+      this.isSyncing = false;
     }
   }
 

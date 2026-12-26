@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { REPO_FILES, STORAGE_KEYS } from '../src/constants';
 
-type Choice = 'Replace Local (Download from GitHub)' | 'Replace Remote (Upload from this device)';
+type Choice = 'Merge (Combine Local & Remote)' | 'Replace Local (Download from GitHub)' | 'Replace Remote (Upload from this device)';
 let choice: Choice | undefined;
 let settings: Map<string, unknown>;
 let notices: string[];
@@ -73,11 +74,12 @@ function harness(
   const state = new Map<string, unknown>([[STORAGE_KEYS.IS_SYNC_ENABLED, options.enabled ?? false]]);
   let reads = 0;
   let logins = 0;
+  let uploadFailures = 0;
   const octokit = {
     rest: {
       repos: { get: async () => ({ data: { default_branch: 'main' } }) },
       git: {
-        getRef: async () => ({ data: { object: { sha: `remote-${++reads}` } } }),
+        getRef: async ({ repo }: { repo: string }) => ({ data: { object: { sha: repo === 'previous' ? 'previous-sha' : `remote-${++reads}` } } }),
         getCommit: async ({ commit_sha }: { commit_sha: string }) => {
           events.push(`read:${commit_sha}`);
           return { data: { tree: { sha: 'remote-tree' } } };
@@ -90,7 +92,7 @@ function harness(
         }),
         createBlob: async () => {
           events.push('attempt-upload');
-          if (options.failUpload) {
+          if (options.failUpload && uploadFailures++ === 0) {
             throw new Error('synthetic upload failure');
           }
           return { data: { sha: 'new-blob' } };
@@ -156,7 +158,7 @@ describe('Turn on Settings Sync', () => {
     await manager.turnOnSync();
     expect(events).toContain('upload:target');
     expect(events.indexOf('upload:target')).toBeLessThan(events.indexOf('config:repository'));
-    expect(events.indexOf('config:repository')).toBeLessThan(events.indexOf(`state:${STORAGE_KEYS.IS_SYNC_ENABLED}`));
+    expect(events.indexOf('config:repository')).toBeLessThan(events.lastIndexOf(`state:${STORAGE_KEYS.IS_SYNC_ENABLED}`));
     expect(settings.get('repository')).toBe('test-owner/target');
     expect(state.get(STORAGE_KEYS.IS_SYNC_ENABLED)).toBe(true);
   });
@@ -185,4 +187,30 @@ describe('Turn on Settings Sync', () => {
     expect(events.filter((event) => event.startsWith('read:'))).toEqual(['read:remote-1']);
     expect(state.get(STORAGE_KEYS.IS_SYNC_ENABLED)).toBe(true);
   });
+});
+
+
+it('a failed merge into a new target must not be synced to the previous repository', async () => {
+  choice = 'Merge (Combine Local & Remote)';
+  const { manager, state } = harness({ [REPO_FILES.SETTINGS]: '{"editor.tabSize":3}' }, { enabled: true, failUpload: true });
+  state.set(STORAGE_KEYS.LAST_REMOTE_COMMIT_SHA, 'previous-sha');
+  state.set(STORAGE_KEYS.LAST_SYNCED_FILES_HASH, createHash('sha256').update(REPO_FILES.SETTINGS).update('{"editor.fontSize":16}').digest('hex'));
+  await manager.turnOnSync();
+  expect(errors).toHaveLength(1);
+  expect(settings.get('repository')).toBe(previousRepository);
+  expect(state.get(STORAGE_KEYS.IS_SYNC_ENABLED)).toBe(false);
+  expect(state.get(STORAGE_KEYS.SETUP_INCOMPLETE)).toBe(true);
+  expect(errors[0]).toContain('Sync remains off');
+  const merged = JSON.parse(await readFile(join(localDir, 'settings.json'), 'utf-8'));
+  expect(merged['editor.tabSize']).toBe(3);
+  await manager.syncNow();
+  await manager.uploadSettings();
+  await manager.downloadSettings();
+  expect(warnings).toHaveLength(2);
+  expect(events).not.toContain('upload:previous');
+  // A corrected setup can proceed and clears the persisted hold.
+  await manager.turnOnSync();
+  expect(settings.get('repository')).toBe('test-owner/target');
+  expect(state.get(STORAGE_KEYS.SETUP_INCOMPLETE)).toBe(false);
+  expect(state.get(STORAGE_KEYS.IS_SYNC_ENABLED)).toBe(true);
 });

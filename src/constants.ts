@@ -20,7 +20,8 @@ export const STORAGE_KEYS = {
   LAST_REMOTE_COMMIT_SHA: 'repoSettingsSync.lastRemoteCommitSha',
   LAST_SYNCED_TIMESTAMP: 'repoSettingsSync.lastSyncedTimestamp',
   LAST_SYNCED_FILES_HASH: 'repoSettingsSync.lastSyncedFilesHash',
-  IS_SYNC_ENABLED: 'repoSettingsSync.isSyncEnabled'
+  IS_SYNC_ENABLED: 'repoSettingsSync.isSyncEnabled',
+  SETUP_INCOMPLETE: 'repoSettingsSync.setupIncomplete'
 } as const;
 
 export const REPO_FILES = {
