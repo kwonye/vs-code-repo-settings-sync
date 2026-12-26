@@ -88,12 +88,15 @@ export class GitHubClient {
    * Returns a map of relative path -> string content.
    */
   public async fetchAllFiles(owner: string, repo: string, branch: string): Promise<Map<string, string>> {
-    const files = new Map<string, string>();
     const commitSha = await this.getLatestCommitSha(owner, repo, branch);
-    if (!commitSha) {
-      return files;
-    }
+    return commitSha ? this.fetchFilesAtCommit(owner, repo, commitSha) : new Map();
+  }
 
+  /**
+   * Fetches sync files from a pinned snapshot, even if the branch advances.
+   */
+  public async fetchFilesAtCommit(owner: string, repo: string, commitSha: string): Promise<Map<string, string>> {
+    const files = new Map<string, string>();
     try {
       // 1. Get commit to find tree SHA
       const { data: commit } = await this.octokit.rest.git.getCommit({
@@ -132,7 +135,7 @@ export class GitHubClient {
         }
       }
     } catch (err) {
-      this.logger.error(`Failed to fetch files from ${owner}/${repo}@${branch}`, err);
+      this.logger.error(`Failed to fetch files from ${owner}/${repo}@${commitSha}`, err);
       throw err;
     }
 

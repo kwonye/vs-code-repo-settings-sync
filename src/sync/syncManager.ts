@@ -67,6 +67,26 @@ export class SyncManager implements vscode.Disposable {
    * Interactive wizard to turn on Settings Sync.
    */
   public async turnOnSync(): Promise<void> {
+    if (this.isSyncing) {
+      vscode.window.showWarningMessage('Sync is already in progress. Try again after it finishes.');
+      return;
+    }
+
+    // Keep background synchronization on the prior configuration from
+    // racing the initial operation or the switch to the new repository.
+    this.isSyncing = true;
+    try {
+      await this.configureSync();
+    } catch (err) {
+      this.statusBar.setStatus('error');
+      this.logger.error('Could not set up settings sync', err);
+      vscode.window.showErrorMessage('Could not finish setting up Repo Settings Sync. Check the extension log and try again.');
+    } finally {
+      this.isSyncing = false;
+    }
+  }
+
+  private async configureSync(): Promise<void> {
     // 1. Authenticate
     let auth = await this.authManager.getSession();
     if (!auth) {
@@ -119,17 +139,17 @@ export class SyncManager implements vscode.Disposable {
       vscode.window.showInformationMessage(`Created private repository https://github.com/${owner}/${repo}`);
     }
 
-    // 4. Save configuration
-    await config.update('repository', `${owner}/${repo}`, vscode.ConfigurationTarget.Global);
-    await this.context.globalState.update(STORAGE_KEYS.IS_SYNC_ENABLED, true);
+    // 4. Choose how to handle an existing snapshot before enabling sync.
+    const remoteHeadSha = await githubClient.getLatestCommitSha(owner, repo, branch);
+    const remoteFiles = remoteHeadSha
+      ? await githubClient.fetchFilesAtCommit(owner, repo, remoteHeadSha)
+      : new Map<string, string>();
+    const hasRemoteData = Array.from(remoteFiles.keys()).some((path) => path !== REPO_FILES.METADATA);
+    let initialAction: 'upload' | 'download' | 'merge' = 'upload';
 
-    // 5. Check if remote repo has existing settings
-    const remoteFiles = await githubClient.fetchAllFiles(owner, repo, branch);
-    const hasRemoteSettings = remoteFiles.size > 0 && remoteFiles.has(REPO_FILES.SETTINGS);
-
-    if (hasRemoteSettings) {
+    if (hasRemoteData) {
       const action = await vscode.window.showInformationMessage(
-        `Repository ${owner}/${repo} already contains settings. What would you like to do?`,
+        `Repository ${owner}/${repo} already contains sync data. What would you like to do?`,
         { modal: true },
         'Merge (Combine Local & Remote)',
         'Replace Local (Download from GitHub)',
@@ -137,18 +157,34 @@ export class SyncManager implements vscode.Disposable {
       );
 
       if (action === 'Replace Local (Download from GitHub)') {
-        await this.downloadSettings();
-      } else if (action === 'Replace Remote (Upload from this device)') {
-        await this.uploadSettings();
+        initialAction = 'download';
       } else if (action === 'Merge (Combine Local & Remote)') {
-        await this.performMerge(remoteFiles, githubClient, owner, repo, branch);
-      } else {
+        initialAction = 'merge';
+      } else if (action !== 'Replace Remote (Upload from this device)') {
         return;
       }
-    } else {
-      // First upload
-      await this.uploadSettings();
     }
+
+    // 5. Apply the initial sync using the chosen target. Unlike the manual
+    // commands, failures must propagate so the wizard does not enable sync.
+    this.statusBar.setStatus('syncing');
+    if (initialAction === 'download') {
+      if (!remoteHeadSha) {
+        throw new Error('No remote snapshot to download.');
+      }
+      await this.executeDownload(githubClient, owner, repo, branch, remoteHeadSha, remoteFiles);
+    } else if (initialAction === 'merge') {
+      await this.performMerge(remoteFiles, githubClient, owner, repo, branch);
+    } else {
+      const localFiles = await this.collectLocalFiles();
+      await this.executeUpload(githubClient, owner, repo, branch, localFiles, this.computeHash(localFiles));
+    }
+
+    const now = new Date();
+    await config.update('repository', `${owner}/${repo}`, vscode.ConfigurationTarget.Global);
+    await this.context.globalState.update(STORAGE_KEYS.LAST_SYNCED_TIMESTAMP, now.getTime());
+    await this.context.globalState.update(STORAGE_KEYS.IS_SYNC_ENABLED, true);
+    this.statusBar.setStatus('idle', now);
 
     this.startWatchers();
     this.startPolling();
@@ -190,30 +226,29 @@ export class SyncManager implements vscode.Disposable {
       return;
     }
 
-    const auth = await this.authManager.getSession();
-    if (!auth) {
-      this.statusBar.setStatus('error');
-      this.logger.error('No authenticated GitHub session available.');
-      return;
-    }
-
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
-    const repoFullName = config.get<string>('repository');
-    const branch = config.get<string>('branch', DEFAULT_BRANCH);
-
-    if (!repoFullName || !repoFullName.includes('/')) {
-      this.statusBar.setStatus('error');
-      this.logger.error('Invalid repository configuration.');
-      return;
-    }
-
-    const [owner, repo] = repoFullName.split('/');
-    const githubClient = new GitHubClient(auth.octokit);
-
     this.isSyncing = true;
-    this.statusBar.setStatus('syncing');
-
     try {
+      const auth = await this.authManager.getSession();
+      if (!auth) {
+        this.statusBar.setStatus('error');
+        this.logger.error('No authenticated GitHub session available.');
+        return;
+      }
+
+      const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+      const repoFullName = config.get<string>('repository');
+      const branch = config.get<string>('branch', DEFAULT_BRANCH);
+
+      if (!repoFullName || !repoFullName.includes('/')) {
+        this.statusBar.setStatus('error');
+        this.logger.error('Invalid repository configuration.');
+        return;
+      }
+
+      const [owner, repo] = repoFullName.split('/');
+      const githubClient = new GitHubClient(auth.octokit);
+
+      this.statusBar.setStatus('syncing');
       const remoteHeadSha = await githubClient.getLatestCommitSha(owner, repo, branch);
       const lastKnownSha = this.context.globalState.get<string>(STORAGE_KEYS.LAST_REMOTE_COMMIT_SHA);
       const lastFilesHash = this.context.globalState.get<string>(STORAGE_KEYS.LAST_SYNCED_FILES_HASH);
@@ -352,10 +387,11 @@ export class SyncManager implements vscode.Disposable {
     owner: string,
     repo: string,
     branch: string,
-    commitSha: string
+    commitSha: string,
+    snapshot?: ReadonlyMap<string, string>
   ): Promise<void> {
     this.logger.info(`Executing download from ${owner}/${repo}@${branch} (SHA: ${commitSha})`);
-    const remoteFiles = await githubClient.fetchAllFiles(owner, repo, branch);
+    const remoteFiles = snapshot ?? await githubClient.fetchFilesAtCommit(owner, repo, commitSha);
     const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
 
     // 1. Settings
