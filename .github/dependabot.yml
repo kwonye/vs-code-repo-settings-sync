@@ -8,6 +8,8 @@ updates:
     groups:
       minor-and-patch:
         patterns: ["*"]
+        # Still propose API types separately. VSIX packaging checks them against engines.vscode.
+        exclude-patterns: ["@types/vscode"]
         update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
     directory: "/"
