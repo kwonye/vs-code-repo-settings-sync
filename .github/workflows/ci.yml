@@ -41,3 +41,6 @@ jobs:
 
       - name: Build extension
         run: bun run build
+
+      - name: Package extension
+        run: bun run package

@@ -59,7 +59,8 @@ jobs:
                       {'Build & Test': ['Install dependencies',
                                         'Typecheck',
                                         'Run unit tests',
-                                        'Build extension']})}
+                                        'Build extension',
+                                        'Package extension']})}
           EXTRA_CHECKS = set()
           REQUIRED_STATUSES = set()
           DISPATCH_ONLY = set()
